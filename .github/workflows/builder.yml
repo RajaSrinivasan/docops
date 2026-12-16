@@ -1,0 +1,102 @@
+name: Build Container
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  # cache-to type=gha writes the Actions cache. A token limited to
+  # contents and packages cannot, and the exporter then fails the build.
+  actions: write
+
+env:
+  # The action's post step uploads a .dockerbuild record (logs, stats,
+  # outputs). That post step still runs when the build step fails.
+  DOCKER_BUILD_RECORD_UPLOAD: true
+  DOCKER_BUILD_RECORD_RETENTION_DAYS: 30
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/docops
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=sha
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          # rocker/r2u:latest moves. Re-resolve it so a new digest
+          # invalidates cached layers instead of reusing a stale base.
+          pull: true
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Save build outputs
+        if: always()
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          LABELS: ${{ steps.meta.outputs.labels }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE_ID: ${{ steps.build.outputs.imageid }}
+          BUILD_METADATA: ${{ steps.build.outputs.metadata }}
+        run: |
+          mkdir -p build-outputs
+          {
+            echo "event_name=${GITHUB_EVENT_NAME}"
+            echo "ref=${GITHUB_REF}"
+            echo "sha=${GITHUB_SHA}"
+            echo "repository=${GITHUB_REPOSITORY}"
+            echo "build_outcome=${{ steps.build.outcome }}"
+            echo "digest=${DIGEST}"
+            echo "image_id=${IMAGE_ID}"
+            echo "tags:"
+            printf '%s\n' "${TAGS}"
+            echo "labels:"
+            printf '%s\n' "${LABELS}"
+          } > build-outputs/build-summary.txt
+          printf '%s\n' "${BUILD_METADATA}" > build-outputs/build-metadata.json
+          if ! timeout 120 docker buildx history logs > build-outputs/build.log 2>build-outputs/history-logs-error.txt; then
+            echo "docker buildx history logs failed; see history-logs-error.txt" >> build-outputs/build-summary.txt
+          fi
+
+      - name: Upload build outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docops-build-outputs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build-outputs/
+          retention-days: 30
+          if-no-files-found: warn
